@@ -1,0 +1,263 @@
+---
+title: "creative-data-visualization"
+format: html
+author: Qiaoyun Ai
+---
+
+### Introduction
+
+##### Motif detection plays a central role in understanding gene regulation. Conventional motif visualizations typically display nucleotide compositions or sequence logos, which are informative but make it difficult to compare motif distributions across different genotypes.
+
+##### In this project, I aim to improve motif visualization by leveraging FIMO results derived from 2 kb promoter regions of a maize pan-gene. The focus is on two transcription factor motifs (MA1828.1 and MA2408.1), with the goal of enabling clearer cross-genotype comparison of motif locations and significance.
+
+### hide unnecessary message
+
+```{r}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+### load packages
+
+```{r}
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(scales)
+```
+
+### read data
+
+```{r}
+fimo <- read_excel("maize_TCP_motifs.xlsx")
+head(fimo)
+dim(fimo)
+```
+
+##### The dataset was loaded from a FIMO motif scanning result file. Each row represents a detected motif occurrence, including its genomic location, strand, statistical significance, and associated maize genotype. We first inspect the structure and dimensions of the dataset to ensure it was loaded correctly.
+
+### fix column names
+
+```{r}
+colnames(fimo) <- make.names(colnames(fimo))
+colnames(fimo)
+```
+
+### build hits_df
+
+```{r}
+hits_df <- fimo %>%
+  mutate(
+    motif = Motif.ID,
+    line  = Sequence.Name,
+    genotype = Genotype,
+
+    # strand-aware coordinate transform
+    Start_adj = ifelse(Strand == "+", Start, 2000 - End),
+    End_adj   = ifelse(Strand == "+", End,   2000 - Start),
+
+    position = (Start_adj + End_adj) / 2,
+    score = -log10(p.value)
+  )
+
+head(hits_df)
+summary(hits_df$position)
+table(fimo$Strand)
+```
+
+##### This transformation aligns motifs from both strands into a unified coordinate system, enabling direct and consistent comparison of motif positions across genotypes.
+
+### filter
+
+```{r}
+hits_df <- hits_df %>%
+  filter(p.value < 1e-4)
+nrow(fimo)
+nrow(hits_df)
+```
+
+##### Motifs were filtered using a significance threshold (p-value \< 1e-4) to retain high-confidence binding sites. This reduces noise and ensures that the visualization highlights biologically meaningful signals.
+
+### creat y-axis
+
+```{r}
+hits_df$genotype <- factor(hits_df$genotype)
+hits_df$y <- as.numeric(hits_df$genotype)
+
+levels(hits_df$genotype)
+table(hits_df$genotype)
+```
+
+##### Genotypes were converted into a factor and mapped to numeric values to define their positions along the y-axis. Each genotype is displayed as a separate horizontal track, allowing visual comparison across maize lines.
+
+### create edges
+
+```{r}
+edges <- hits_df %>%
+  arrange(genotype, position) %>%
+  group_by(genotype) %>%
+  mutate(
+    xend = lead(position),
+    yend = lead(y)
+  ) %>%
+  filter(!is.na(xend)) %>%
+  filter(abs(position - xend) < 50)
+
+head(edges)
+nrow(edges)
+```
+
+##### Edges were constructed by connecting nearby motif positions within each genotype. Only motifs within 50 bp were linked to emphasize local clustering patterns. This step helps highlight regions where motifs are densely packed.
+
+### build connection data
+
+```{r}
+edges_line <- hits_df %>%
+  arrange(genotype, position) %>%
+  group_by(genotype)
+```
+
+### shapes + colors
+
+```{r}
+# define shapes
+shape_values <- c(
+  "MA1828.1" = 8,   # star
+  "MA2408.1" = 18   # diamond
+)
+
+# make sure motif is factor
+hits_df$motif <- factor(hits_df$motif)
+
+# build DNA-like curves
+dna_df <- hits_df %>%
+  arrange(genotype, position) %>%
+  group_by(genotype) %>%
+  filter(n() > 1) %>%
+  do({
+    x_seq <- seq(min(.$position), max(.$position), length.out = 200)
+
+    y_center <- mean(.$y) 
+
+    amplitude <- 0.15
+    freq <- 2 * pi / (max(x_seq) - min(x_seq)) * 6
+
+    data.frame(
+      x = x_seq,
+      y1 = y_center + amplitude * sin(freq * (x_seq - min(x_seq))),
+      y2 = y_center - amplitude * sin(freq * (x_seq - min(x_seq))),
+      genotype = unique(.$genotype)
+    )
+  }) %>%
+  ungroup()
+
+summary(hits_df$score)
+```
+
+### Plot
+
+```{r}
+ggplot() +
+
+  ## DNA strand 1 
+  geom_line(
+    data = dna_df,
+    aes(x = x, y = y1, color = genotype),
+    alpha = 0.25,
+    linewidth = 0.6
+  ) +
+
+  ## DNA strand 2
+  geom_line(
+    data = dna_df,
+    aes(x = x, y = y2, color = genotype),
+    alpha = 0.25,
+    linewidth = 0.6
+  ) +
+
+  ## glow layer
+  geom_point(
+    data = hits_df,
+    aes(x = position, y = y),
+    color = "grey80",
+    size = 5,
+    alpha = 0.18
+  ) +
+
+  ## main motif points
+  geom_point(
+    data = hits_df,
+    aes(
+      x = position,
+      y = y,
+      color = genotype,
+      shape = motif,
+      size = score
+    ),
+    alpha = 0.95,
+    stroke = 1.2   
+  ) +
+
+  # scales
+  scale_color_manual(
+    values = scales::hue_pal(l = 60, c = 100)(
+      length(levels(hits_df$genotype))
+    )
+  ) +
+
+  scale_shape_manual(values = shape_values, na.translate = TRUE) +
+
+  scale_size(range = c(2, 5)) +
+
+  # motif legend
+  guides(
+    color = "none",
+    size  = "none",
+    shape = guide_legend(
+      title = "Motif",
+      override.aes = list(
+        size = 3,
+        color = "black"
+      )
+    )
+  ) +
+
+  # y-axis labels
+  scale_y_continuous(
+    breaks = seq_along(levels(hits_df$genotype)),
+    labels = levels(hits_df$genotype)
+  ) +
+
+  coord_cartesian(xlim = c(0, 2100)) +
+
+  # theme
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(color = "grey60"),
+    legend.position = "right",
+    legend.title = element_text(size = 10),
+    legend.text  = element_text(size = 9)
+  ) +
+
+  # labels
+  labs(
+    x = "Promoter position (bp)",
+    y = "Genotype"
+  )
+```
+### Interpretation of the visualization
+
+##### This visualization illustrates the distribution of transcription factor binding motifs across promoter regions in multiple maize genotypes. Each horizontal track represents a genotype, while the x-axis corresponds to positions within a standardized promoter region (0–2000 bp).
+
+##### Motif occurrences are encoded using multiple visual channels. Shape distinguishes motif identity (MA1828.1 vs. MA2408.1), size reflects statistical significance (−log10 p-value), and color differentiates genotypes.
+
+##### Patterns in the plot reveal both shared and genotype-specific motif distributions. Clusters of motifs at similar positions across genotypes suggest conserved regulatory elements, whereas genotype-specific occurrences may indicate divergence in regulatory architecture.
+
+### Creative Design and Rationale
+
+##### To move beyond traditional motif representations based solely on nucleotide composition, this visualization introduces a spatial and structural perspective. For each genotype, two sinusoidal curves are drawn to mimic the double-helix structure of DNA, providing a continuous visual backbone that connects motif positions.
+
+##### This design improves readability by organizing motifs along a biologically meaningful structure while preserving positional information. The combination of shape, size, and color allows viewers to quickly identify motif identity, significance, and genotype-specific patterns, making cross-genotype comparison more intuitive.
